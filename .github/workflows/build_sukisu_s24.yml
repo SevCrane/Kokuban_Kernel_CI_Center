@@ -25,7 +25,7 @@ jobs:
     env:
       PROJECT: s24_sm8650
       VARIANT: sukisu
-      KERNEL_REF: 7c7f8dd8302865246975099b2388475deda2b8f4
+      KERNEL_REF: e022ae12f5cf5acbd0fa0214a14c6e4992384ea9
       SUKISU_COMMIT: 5a3ec4145059ed2c4f22c70a16a28a616e104c33
       KP_VERSION: 0.14.0
       ARTIFACT_DIR: build_artifacts

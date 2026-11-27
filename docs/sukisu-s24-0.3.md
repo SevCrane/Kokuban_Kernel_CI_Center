@@ -5,12 +5,13 @@ from Kokuban's clean `main` source and does not use BakaSU hooks.
 
 Pinned components:
 
-- Kernel source: `7c7f8dd8302865246975099b2388475deda2b8f4`
+- Kernel source base: `e022ae12f5cf5acbd0fa0214a14c6e4992384ea9`
 - SukiSU Nova built-in: `5a3ec4145059ed2c4f22c70a16a28a616e104c33`
 - SukiSU KernelPatch: `0.14.0`
 - SUSFS: the revision and S24 adaptation already pinned in `configs/projects.json`
 
-The 0.3 image enables:
+The BakaSU manual-hook patch is reversed from this base before the SukiSU
+root source is integrated. The 0.3 image enables:
 
 ```text
 CONFIG_KSU=y

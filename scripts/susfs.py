@@ -188,16 +188,13 @@ def integrate(source, project, defconfig, root_variant, offline=False, patchset=
                              checkout_patchset(config, cache, offline))
     patch = (ROOT / config['local_patch']) if config.get('local_patch') else patchset / config['patch']
     paths = patch_paths(patch.read_text())
-    manual_present = False
-    manual_patch = None
-    if normalized_variant(root_variant) == 'bakasu':
-        manual_patch = ROOT / 'configs/bakasu' / f'{project}.patch'
-        manual_present = any('CONFIG_KSU_MANUAL_HOOK' in (source / name).read_text()
-                             for name in REQUIRED_HOOKS)
-        if manual_present and not manual_patch.exists():
-            raise ValueError(f'{project}: existing manual hooks need a reviewed reverse patch')
-        if manual_present:
-            paths |= patch_paths(manual_patch.read_text())
+    manual_patch = ROOT / 'configs/bakasu' / f'{project}.patch'
+    manual_present = any('CONFIG_KSU_MANUAL_HOOK' in (source / name).read_text()
+                         for name in REQUIRED_HOOKS)
+    if manual_present and not manual_patch.exists():
+        raise ValueError(f'{project}: existing manual hooks need a reviewed reverse patch')
+    if manual_present:
+        paths |= patch_paths(manual_patch.read_text())
     payloads = {}
     for directory in ('fs', 'include/linux'):
         for file in (patchset / 'kernel_patches' / directory).glob('*'):
@@ -214,7 +211,7 @@ def integrate(source, project, defconfig, root_variant, offline=False, patchset=
             target.parent.mkdir(parents=True, exist_ok=True)
             if original.is_file():
                 shutil.copy2(original, target)
-        if manual_present and manual_patch is not None:
+        if manual_present:
             apply_checked_patch(stage, manual_patch, reverse=True)
         apply_checked_patch(stage, patch)
         for relative, file in payloads.items():
