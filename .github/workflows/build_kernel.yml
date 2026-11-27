@@ -1,4 +1,5 @@
 name: Build Kernel
+# Fork workflow registration trigger.
 on:
   workflow_dispatch:
     inputs:
