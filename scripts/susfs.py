@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integrate a pinned SUSFS patchset as a separate BakaSU hook mode."""
+"""Integrate a pinned SUSFS patchset for a supported integrated root variant."""
 import argparse
 import hashlib
 import fcntl
@@ -25,7 +25,7 @@ REQUIRED_HOOKS = {
     'kernel/reboot.c': ['ksu_handle_sys_reboot'],
     'drivers/input/input.c': ['ksu_handle_input_handle_event'],
 }
-REQUIRED_CONFIG = {
+BAKASU_REQUIRED_CONFIG = {
     'CONFIG_KSU': 'y',
     'CONFIG_KSU_SUSFS': 'y',
     'CONFIG_KSU_MANUAL_HOOK': 'n',
@@ -40,26 +40,61 @@ REQUIRED_CONFIG = {
     'CONFIG_KSU_SUSFS_OPEN_REDIRECT': 'y',
     'CONFIG_KSU_SUSFS_SUS_MAP': 'y',
 }
+SUKISU_REQUIRED_CONFIG = {
+    'CONFIG_KSU': 'y',
+    'CONFIG_KSU_SUSFS': 'y',
+    'CONFIG_KSU_SUSFS_INLINE_HOOK': 'y',
+    'CONFIG_KSU_HACK_ARM64_BRANCH_LINK': 'n',
+    'CONFIG_KSU_TAMPER_SYSCALL_TABLE': 'n',
+    'CONFIG_KSU_SUSFS_SUS_PATH': 'y',
+    'CONFIG_KSU_SUSFS_SUS_MOUNT': 'y',
+    'CONFIG_KSU_SUSFS_SUS_KSTAT': 'y',
+    'CONFIG_KSU_SUSFS_SPOOF_UNAME': 'y',
+    'CONFIG_KSU_SUSFS_ENABLE_LOG': 'y',
+    'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS': 'y',
+    'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG': 'y',
+    'CONFIG_KSU_SUSFS_OPEN_REDIRECT': 'y',
+    'CONFIG_KSU_SUSFS_SUS_MAP': 'y',
+}
 
 
-def check_config(path):
+def normalized_variant(variant):
+    if variant in ('resukisu', 'sukisuultra'):
+        return 'bakasu'
+    if variant == 'sukisu-nova':
+        return 'sukisu'
+    return variant
+
+
+def required_config(variant):
+    normalized = normalized_variant(variant)
+    if normalized == 'bakasu':
+        return BAKASU_REQUIRED_CONFIG
+    if normalized == 'sukisu':
+        return SUKISU_REQUIRED_CONFIG
+    raise ValueError(f'{variant}: SUSFS requires an integrated root variant')
+
+
+def check_config(path, variant):
+    entries = required_config(variant)
     values = hooks.config_values(path)
-    for key, wanted in REQUIRED_CONFIG.items():
+    for key, wanted in entries.items():
         if values.get(key, 'n') != wanted:
             raise ValueError(f'{path}: {key} must be {wanted}, got {values.get(key, "n")}')
 
 
-def configure(path):
+def configure(path, variant):
+    entries = required_config(variant)
     lines = []
     for line in path.read_text().splitlines():
         match = re.match(r'(?:# )?(CONFIG_\w+)(?:=| is not set)', line)
-        if match and (match[1] in REQUIRED_CONFIG or match[1].startswith('CONFIG_KSU_MANUAL_HOOK_AUTO_')):
+        if match and (match[1] in entries or match[1].startswith('CONFIG_KSU_MANUAL_HOOK_AUTO_')):
             continue
         lines.append(line)
     lines.extend(f'{key}={value}' if value != 'n' else f'# {key} is not set'
-                 for key, value in REQUIRED_CONFIG.items())
+                 for key, value in entries.items())
     path.write_text('\n'.join(lines) + '\n')
-    check_config(path)
+    check_config(path, variant)
 
 
 def patch_paths(content):
@@ -121,7 +156,7 @@ def checkout_patchset(config, destination, offline):
     return destination
 
 
-def integrate(source, project, defconfig, offline=False, patchset=None):
+def integrate(source, project, defconfig, root_variant, offline=False, patchset=None):
     config = json.loads((ROOT / 'configs/projects.json').read_text())[project].get('susfs')
     if not config:
         raise ValueError(f'{project}: no SUSFS patchset configured')
@@ -131,7 +166,10 @@ def integrate(source, project, defconfig, offline=False, patchset=None):
     if not expected or expected[1] != version:
         raise ValueError(f'{project}: SUSFS patchset does not target Linux {version}')
     marker = source / '.kokuban-susfs.json'
-    identity = {key: config[key] for key in ('repo', 'revision', 'patch')}
+    identity = {
+        **{key: config[key] for key in ('repo', 'revision', 'patch')},
+        'root_variant': normalized_variant(root_variant),
+    }
     if config.get('local_patch'):
         identity['local_patch_sha256'] = hashlib.sha256((ROOT / config['local_patch']).read_bytes()).hexdigest()
     if (marker.exists() and (source / 'fs/susfs.c').exists()
@@ -139,24 +177,27 @@ def integrate(source, project, defconfig, offline=False, patchset=None):
         if json.loads(marker.read_text()) != identity:
             raise ValueError('SUSFS source revision changed; use a clean source checkout')
         check_hooks(source)
-        configure(source / 'arch/arm64/configs' / defconfig)
+        configure(source / 'arch/arm64/configs' / defconfig, root_variant)
         return
     cache = ROOT / '.superpowers/susfs-cache' / config['revision']
     if patchset is None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         with (cache.parent / f'{config["revision"]}.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return integrate(source, project, defconfig, offline,
+            return integrate(source, project, defconfig, root_variant, offline,
                              checkout_patchset(config, cache, offline))
     patch = (ROOT / config['local_patch']) if config.get('local_patch') else patchset / config['patch']
     paths = patch_paths(patch.read_text())
-    manual_patch = ROOT / 'configs/bakasu' / f'{project}.patch'
-    manual_present = any('CONFIG_KSU_MANUAL_HOOK' in (source / name).read_text()
-                         for name in REQUIRED_HOOKS)
-    if manual_present and not manual_patch.exists():
-        raise ValueError(f'{project}: existing manual hooks need a reviewed reverse patch')
-    if manual_present:
-        paths |= patch_paths(manual_patch.read_text())
+    manual_present = False
+    manual_patch = None
+    if normalized_variant(root_variant) == 'bakasu':
+        manual_patch = ROOT / 'configs/bakasu' / f'{project}.patch'
+        manual_present = any('CONFIG_KSU_MANUAL_HOOK' in (source / name).read_text()
+                             for name in REQUIRED_HOOKS)
+        if manual_present and not manual_patch.exists():
+            raise ValueError(f'{project}: existing manual hooks need a reviewed reverse patch')
+        if manual_present:
+            paths |= patch_paths(manual_patch.read_text())
     payloads = {}
     for directory in ('fs', 'include/linux'):
         for file in (patchset / 'kernel_patches' / directory).glob('*'):
@@ -173,13 +214,13 @@ def integrate(source, project, defconfig, offline=False, patchset=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             if original.is_file():
                 shutil.copy2(original, target)
-        if manual_present:
+        if manual_present and manual_patch is not None:
             apply_checked_patch(stage, manual_patch, reverse=True)
         apply_checked_patch(stage, patch)
         for relative, file in payloads.items():
             shutil.copy2(file, stage / relative)
         check_hooks(stage)
-        configure(stage / 'arch/arm64/configs' / defconfig)
+        configure(stage / 'arch/arm64/configs' / defconfig, root_variant)
         for relative in paths:
             target = source / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -193,15 +234,17 @@ def main():
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--project', required=True)
     parser.add_argument('--defconfig', required=True)
+    parser.add_argument('--root-variant', default='bakasu')
     parser.add_argument('--check-config', type=Path)
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--patchset', type=Path)
     args = parser.parse_args()
     if args.check_config:
         check_hooks(hooks.kernel_root(args.source.resolve()))
-        check_config(args.check_config)
+        check_config(args.check_config, args.root_variant)
     else:
-        integrate(args.source, args.project, args.defconfig, args.offline, args.patchset)
+        integrate(args.source, args.project, args.defconfig, args.root_variant,
+                  args.offline, args.patchset)
 
 
 if __name__ == '__main__':

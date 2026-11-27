@@ -122,6 +122,12 @@ pub const KSU_CONFIG_JSON: &str = r#"{
         "branch": "main",
         "setup_url": "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh",
         "setup_args": ["main"]
+    },
+    "sukisu": {
+        "repo": "https://github.com/SukiSU-Nova/SukiSU-Nova.git",
+        "branch": "builtin-new",
+        "setup_url": "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/5a3ec4145059ed2c4f22c70a16a28a616e104c33/kernel/setup.sh",
+        "setup_args": ["5a3ec4145059ed2c4f22c70a16a28a616e104c33"]
     }
 }"#;
 

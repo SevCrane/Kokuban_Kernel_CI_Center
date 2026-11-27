@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::config::{AbiBaseline, AnyKernelConfig, BbgConfig, ProjectConfig};
 use crate::utils::{
     cache_file_name, command_exists, env_flag, file_sha256, handle_notify, is_bakasu_variant,
-    load_anykernel_config, load_project, run_cmd, run_cmd_with_env, set_github_output,
-    url_file_name, variant_suffix,
+    is_sukisu_variant, load_anykernel_config, load_project, run_cmd, run_cmd_with_env,
+    set_github_output, url_file_name, variant_suffix,
 };
 
 const ANYKERNEL_REPO: &str = "https://github.com/YuzakiKokuban/AnyKernel3.git";
@@ -22,6 +22,13 @@ const GKI_612_BUILD_STYLE: &str = "gki-6.12";
 /// Soc suffix that historically selected the same pipeline via the project key
 /// (`mi17_sm8850`), kept so that entry needs no config change.
 const GKI_612_LEGACY_SOC: &str = "sm8850";
+const SUKISU_REPO: &str = "https://github.com/SukiSU-Nova/SukiSU-Nova.git";
+const SUKISU_COMMIT: &str = "5a3ec4145059ed2c4f22c70a16a28a616e104c33";
+const SUKISU_KP_VERSION: &str = "0.14.0";
+const SUKISU_KPTOOLS_SHA256: &str =
+    "a6b912ca964d35427d7fbcd87273abac604970e9746fa0613362be971f07259d";
+const SUKISU_KPIMG_SHA256: &str =
+    "ab020f31ca1c058603917e46d8a6691fbce0dd5cdc135a9cd8dc780e89472716";
 
 const GKI_CUSTOM_KCONFIG_ENTRIES: &[(&str, &str)] = &[
     ("CONFIG_OVERLAY_FS_REDIRECT_DIR", "y"),
@@ -40,6 +47,20 @@ const COMMON_KSU_KCONFIG_ENTRIES: &[(&str, &str)] = &[
         "\"%TAG_NAME%-%COMMIT_SHA%-KokubanKernel@%REPO_NAME%\"",
     ),
 ];
+const SUKISU_KCONFIG_ENTRIES: &[(&str, &str)] = &[
+    ("CONFIG_KSU", "y"),
+    ("CONFIG_KPM", "y"),
+    ("CONFIG_KALLSYMS", "y"),
+    ("CONFIG_KALLSYMS_ALL", "y"),
+];
+
+fn ksu_kconfig_entries(variant: &str) -> &'static [(&'static str, &'static str)] {
+    if is_sukisu_variant(variant) {
+        SUKISU_KCONFIG_ENTRIES
+    } else {
+        COMMON_KSU_KCONFIG_ENTRIES
+    }
+}
 
 fn verify_toolchain_checksum(
     url: &str,
@@ -369,6 +390,166 @@ fn run_setup_script(url: &str, setup_arg: Option<&str>, cwd: &Path) -> Result<()
     }
 
     run_cmd_with_env(&["bash", "-c", &cmd], Some(cwd), &envs)
+}
+
+fn integrate_sukisu_source(kernel_source_path: &Path) -> Result<()> {
+    let driver_dir = find_first_existing_dir(
+        kernel_source_path,
+        &["common/drivers".to_string(), "drivers".to_string()],
+    )
+    .ok_or_else(|| anyhow!("SukiSU could not locate the kernel drivers directory"))?;
+    let source_root = if driver_dir.ends_with("common/drivers") {
+        driver_dir
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid SukiSU common source root"))?
+    } else {
+        kernel_source_path
+    };
+    let sukisu_root = source_root.join("SukiSU");
+    if sukisu_root.exists() {
+        return Err(anyhow!(
+            "Refusing to replace existing SukiSU checkout at {}",
+            sukisu_root.display()
+        ));
+    }
+
+    println!("Cloning SukiSU Nova at pinned commit {SUKISU_COMMIT}");
+    let sukisu_string = sukisu_root
+        .to_str()
+        .ok_or_else(|| anyhow!("SukiSU checkout path is not UTF-8"))?;
+    run_cmd(
+        &[
+            "git",
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            SUKISU_REPO,
+            sukisu_string,
+        ],
+        Some(source_root),
+        false,
+    )?;
+    run_cmd(
+        &["git", "fetch", "--depth", "1", "origin", SUKISU_COMMIT],
+        Some(&sukisu_root),
+        false,
+    )?;
+    run_cmd(
+        &["git", "checkout", "--detach", SUKISU_COMMIT],
+        Some(&sukisu_root),
+        false,
+    )?;
+
+    let driver_link = driver_dir.join("kernelsu");
+    if driver_link.exists() || driver_link.symlink_metadata().is_ok() {
+        if driver_link.is_dir() && !driver_link.is_symlink() {
+            return Err(anyhow!(
+                "Refusing to replace a real kernelsu directory at {}",
+                driver_link.display()
+            ));
+        }
+        fs::remove_file(&driver_link)?;
+    }
+    std::os::unix::fs::symlink(sukisu_root.join("kernel"), &driver_link)
+        .context("Failed to link SukiSU kernel driver")?;
+
+    let driver_makefile = driver_dir.join("Makefile");
+    edit_text_file(&driver_makefile, |mut content| {
+        if !content.contains("kernelsu") {
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str("\nobj-$(CONFIG_KSU) += kernelsu/\n");
+        }
+        content
+    })?;
+
+    let driver_kconfig = driver_dir.join("Kconfig");
+    edit_text_file(&driver_kconfig, |mut content| {
+        if !content.contains("drivers/kernelsu/Kconfig") {
+            if let Some(index) = content.rfind("endmenu") {
+                content.insert_str(index, "source \"drivers/kernelsu/Kconfig\"\n");
+            } else {
+                content.push_str("\nsource \"drivers/kernelsu/Kconfig\"\n");
+            }
+        }
+        content
+    })?;
+
+    let actual = run_cmd(
+        &["git", "rev-parse", "HEAD"],
+        Some(&driver_link),
+        true,
+    )?
+    .unwrap_or_default();
+    crate::watcher::verify_installed_commit(SUKISU_COMMIT, &actual)?;
+    Ok(())
+}
+
+fn verify_sukisu_kpm_tool(path: &Path, expected: &str) -> Result<()> {
+    if !path.is_file() {
+        return Err(anyhow!(
+            "Missing SukiSU KernelPatch {SUKISU_KP_VERSION} tool: {}",
+            path.display()
+        ));
+    }
+    let actual = file_sha256(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(anyhow!(
+            "SukiSU KernelPatch tool checksum mismatch for {}\nexpected: {}\nactual:   {}",
+            path.display(),
+            expected,
+            actual
+        ));
+    }
+    Ok(())
+}
+
+fn patch_sukisu_kpm_image(image_path: &Path) -> Result<()> {
+    let tools_dir = env::var_os("KOKUBAN_KP_TOOLS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::utils::get_root_dir);
+    let kptools = tools_dir.join("kptools-linux");
+    let kpimg = tools_dir.join("kpimg");
+    verify_sukisu_kpm_tool(&kptools, SUKISU_KPTOOLS_SHA256)?;
+    verify_sukisu_kpm_tool(&kpimg, SUKISU_KPIMG_SHA256)?;
+
+    let image_dir = image_path
+        .parent()
+        .ok_or_else(|| anyhow!("Kernel Image has no parent directory"))?;
+    let patched = image_dir.join("Image.kpatch");
+    let _ = fs::remove_file(&patched);
+    run_cmd(
+        &[
+            kptools
+                .to_str()
+                .ok_or_else(|| anyhow!("kptools path is not UTF-8"))?,
+            "-p",
+            "-s",
+            "123",
+            "-i",
+            "Image",
+            "-k",
+            kpimg
+                .to_str()
+                .ok_or_else(|| anyhow!("kpimg path is not UTF-8"))?,
+            "-o",
+            patched
+                .to_str()
+                .ok_or_else(|| anyhow!("patched Image path is not UTF-8"))?,
+        ],
+        Some(image_dir),
+        false,
+    )?;
+    if !patched.is_file() || patched.metadata()?.len() <= image_path.metadata()?.len() {
+        return Err(anyhow!(
+            "SukiSU KernelPatch did not produce a larger patched kernel image"
+        ));
+    }
+    fs::rename(&patched, image_path)?;
+    fs::set_permissions(image_path, fs::Permissions::from_mode(0o644))?;
+    println!("Injected SukiSU KernelPatch {SUKISU_KP_VERSION} into Image");
+    Ok(())
 }
 
 fn upsert_kconfig_entry(content: &str, key: &str, value: &str) -> String {
@@ -1953,6 +2134,7 @@ pub fn integrate_susfs(
     project: &str,
     defconfig: &str,
     final_config: Option<&Path>,
+    root_variant: &str,
 ) -> Result<()> {
     let mut command = std::process::Command::new("python3");
     command
@@ -1962,7 +2144,9 @@ pub fn integrate_susfs(
         .arg("--project")
         .arg(project)
         .arg("--defconfig")
-        .arg(defconfig);
+        .arg(defconfig)
+        .arg("--root-variant")
+        .arg(root_variant);
     if let Some(config) = final_config {
         command.arg("--check-config").arg(config);
     }
@@ -2665,12 +2849,18 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
         .filter(|arg| !arg.is_empty())
         .unwrap_or("main");
 
-    let setup_url = match branch.as_str() {
-        _ if is_bakasu_variant(&branch) => Some((
+    let setup_url = if is_bakasu_variant(&branch) {
+        Some((
             "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh",
             bakasu_setup_arg,
-        )),
-        _ => None,
+        ))
+    } else if is_sukisu_variant(&branch) {
+        Some((
+            "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/5a3ec4145059ed2c4f22c70a16a28a616e104c33/kernel/setup.sh",
+            SUKISU_COMMIT,
+        ))
+    } else {
+        None
     };
 
     let pinned_setup_url = if bakasu_setup_arg.len() == 40
@@ -2686,25 +2876,38 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
     };
 
     if let Some((url, arg)) = setup_url {
-        run_setup_script(
-            pinned_setup_url.as_deref().unwrap_or(url),
-            Some(arg),
-            &kernel_source_path,
-        )?;
-        if pinned_setup_url.is_some() {
-            let defconfig_path = project_defconfig_path(&kernel_source_path, &proj.defconfig)?;
-            let source_root = defconfig_path
-                .ancestors()
-                .nth(4)
-                .ok_or_else(|| anyhow!("Cannot locate kernel root for BakaSU verification"))?;
-            let driver = fs::canonicalize(source_root.join("drivers/kernelsu"))
-                .context("Cannot locate the installed BakaSU driver")?;
-            let actual =
-                run_cmd(&["git", "rev-parse", "HEAD"], Some(&driver), true)?.unwrap_or_default();
-            crate::watcher::verify_installed_commit(arg, &actual)?;
+        if is_sukisu_variant(&branch) {
+            integrate_sukisu_source(&kernel_source_path)?;
+        } else {
+            run_setup_script(
+                pinned_setup_url.as_deref().unwrap_or(url),
+                Some(arg),
+                &kernel_source_path,
+            )?;
+            if pinned_setup_url.is_some() {
+                let defconfig_path = project_defconfig_path(&kernel_source_path, &proj.defconfig)?;
+                let source_root = defconfig_path
+                    .ancestors()
+                    .nth(4)
+                    .ok_or_else(|| anyhow!("Cannot locate kernel root for BakaSU verification"))?;
+                let driver = fs::canonicalize(source_root.join("drivers/kernelsu"))
+                    .context("Cannot locate the installed BakaSU driver")?;
+                let actual =
+                    run_cmd(&["git", "rev-parse", "HEAD"], Some(&driver), true)?
+                        .unwrap_or_default();
+                crate::watcher::verify_installed_commit(arg, &actual)?;
+            }
         }
         if apply_susfs {
-            integrate_susfs(&kernel_source_path, &project_key, &proj.defconfig, None)?;
+            integrate_susfs(
+                &kernel_source_path,
+                &project_key,
+                &proj.defconfig,
+                None,
+                &branch,
+            )?;
+        } else if is_sukisu_variant(&branch) {
+            return Err(anyhow!("SukiSU 0.3 requires SUSFS"));
         } else {
             integrate_bakasu_hooks(&kernel_source_path, &project_key, &proj.defconfig, None)?;
         }
@@ -2713,6 +2916,9 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
     let mut feature_suffixes = Vec::new();
     if apply_susfs {
         feature_suffixes.push("susfs".to_string());
+    }
+    if is_sukisu_variant(&branch) {
+        feature_suffixes.push("kpm".to_string());
     }
     if apply_hybridmount {
         apply_hybridmount_overlay(&kernel_source_path, &proj.defconfig)?;
@@ -2974,7 +3180,7 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
     if setup_url.is_some() {
         update_kconfig_file(
             &kernel_source_path.join("out/.config"),
-            COMMON_KSU_KCONFIG_ENTRIES,
+            ksu_kconfig_entries(&branch),
         )?;
     }
 
@@ -3047,6 +3253,7 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
                 &project_key,
                 &proj.defconfig,
                 Some(&final_config),
+                &branch,
             )?;
         } else {
             integrate_bakasu_hooks(
@@ -3056,7 +3263,7 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
                 Some(&final_config),
             )?;
         }
-        validate_kconfig_entries(&final_config, COMMON_KSU_KCONFIG_ENTRIES)?;
+        validate_kconfig_entries(&final_config, ksu_kconfig_entries(&branch))?;
     }
     // Report dropped fragment entries before the ABI checks: if a tuning experiment
     // silently applied nothing, that is the first thing worth knowing.
@@ -3080,7 +3287,7 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
     if is_gki_612 {
         validate_kconfig_entries(&final_config, GKI_CUSTOM_KCONFIG_ENTRIES)?;
         if setup_url.is_some() {
-            validate_kconfig_entries(&final_config, COMMON_KSU_KCONFIG_ENTRIES)?;
+            validate_kconfig_entries(&final_config, ksu_kconfig_entries(&branch))?;
         }
     }
 
@@ -3177,6 +3384,10 @@ pub fn handle_build(options: BuildOptions) -> Result<()> {
         .join(image_name);
     if !image_path.exists() {
         return Err(anyhow!("Image not found at {:?}", image_path));
+    }
+
+    if is_sukisu_variant(&branch) {
+        patch_sukisu_kpm_image(&image_path)?;
     }
 
     fs::copy(image_path, Path::new("AnyKernel3").join(image_name))?;

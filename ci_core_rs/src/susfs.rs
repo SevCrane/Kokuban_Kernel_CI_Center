@@ -1,5 +1,5 @@
 use crate::config::SusfsConfig;
-use crate::utils::is_bakasu_variant;
+use crate::utils::is_root_variant;
 use anyhow::{Result, anyhow};
 
 pub fn resolve(
@@ -8,11 +8,11 @@ pub fn resolve(
     config: Option<&SusfsConfig>,
 ) -> Result<bool> {
     let enabled = requested.unwrap_or_else(|| {
-        is_bakasu_variant(variant) && config.is_some_and(|config| config.default_enabled)
+        is_root_variant(variant) && config.is_some_and(|config| config.default_enabled)
     });
-    if enabled && !is_bakasu_variant(variant) {
+    if enabled && !is_root_variant(variant) {
         return Err(anyhow!(
-            "SUSFS requires the bakasu build variant; LKM is unsupported"
+            "SUSFS requires an integrated root build variant (bakasu or sukisu); LKM is unsupported"
         ));
     }
     if enabled && config.is_none() {
@@ -36,6 +36,7 @@ mod tests {
     #[test]
     fn defaults_are_project_and_variant_specific() {
         assert!(resolve(None, "bakasu", Some(&config())).unwrap());
+        assert!(resolve(None, "sukisu", Some(&config())).unwrap());
         assert!(!resolve(None, "main", Some(&config())).unwrap());
         assert!(!resolve(None, "bakasu", None).unwrap());
         assert!(!resolve(Some(false), "bakasu", Some(&config())).unwrap());

@@ -29,6 +29,7 @@ on:
         options:
           - default
           - bakasu
+          - sukisu
           - lkm
         default: 'default'
       do_release:

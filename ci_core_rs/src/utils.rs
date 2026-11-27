@@ -147,6 +147,7 @@ pub fn load_anykernel_config(config_key: &str) -> Result<AnyKernelConfig> {
 pub fn normalize_variant_name(variant: &str) -> String {
     match variant {
         "resukisu" | "sukisuultra" => "bakasu".to_string(),
+        "sukisu-nova" => "sukisu".to_string(),
         _ => variant.to_string(),
     }
 }
@@ -155,12 +156,22 @@ pub fn variant_suffix(variant: &str) -> String {
     match normalize_variant_name(variant).as_str() {
         "main" | "lkm" => "LKM".to_string(),
         "bakasu" => "BakaSU".to_string(),
+        "sukisu" => "SukiSU".to_string(),
         _ => variant.to_uppercase(),
     }
 }
 
 pub fn is_bakasu_variant(variant: &str) -> bool {
     normalize_variant_name(variant) == "bakasu"
+}
+
+pub fn is_sukisu_variant(variant: &str) -> bool {
+    normalize_variant_name(variant) == "sukisu"
+}
+
+pub fn is_root_variant(variant: &str) -> bool {
+    let normalized = normalize_variant_name(variant);
+    normalized == "bakasu" || normalized == "sukisu"
 }
 
 pub fn save_json<T: serde::Serialize>(path: &Path, data: &T) -> Result<()> {
@@ -502,9 +513,15 @@ mod tests {
             assert_eq!(variant_suffix(variant), "BakaSU");
             assert!(is_bakasu_variant(variant));
         }
+        assert_eq!(normalize_variant_name("sukisu-nova"), "sukisu");
+        assert_eq!(variant_suffix("sukisu"), "SukiSU");
+        assert!(is_sukisu_variant("sukisu"));
+        assert!(is_root_variant("sukisu"));
         assert_eq!(variant_suffix("main"), "LKM");
         assert_eq!(variant_suffix("lkm"), "LKM");
         assert!(!is_bakasu_variant("main"));
+        assert!(!is_sukisu_variant("main"));
+        assert!(!is_root_variant("main"));
         assert_eq!(
             normalize_variant_name("feature-resukisu"),
             "feature-resukisu"

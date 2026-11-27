@@ -1,0 +1,136 @@
+name: Build Kokuban S24 SukiSU 0.3
+
+on:
+  push:
+    branches:
+      - ci-sukisu
+    paths:
+      - .github/workflows/build_sukisu_s24.yml
+      - ci_core_rs/**
+      - configs/**
+      - scripts/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-build-s24-sm8650-sukisu
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROJECT: s24_sm8650
+      VARIANT: sukisu
+      KERNEL_REF: 7c7f8dd8302865246975099b2388475deda2b8f4
+      SUKISU_COMMIT: 5a3ec4145059ed2c4f22c70a16a28a616e104c33
+      KP_VERSION: 0.14.0
+      ARTIFACT_DIR: build_artifacts
+
+    steps:
+      - name: Checkout CI
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.92.0
+
+      - name: Build CI Core
+        run: |
+          cargo build --release --locked --manifest-path ci_core_rs/Cargo.toml
+          cp ci_core_rs/target/release/kokuban_ci_core ./kokuban_ci_core
+
+      - name: Download pinned KernelPatch tools
+        run: |
+          mkdir -p kp-tools
+          curl -fL --retry 5 --retry-delay 3 \
+            "https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch/releases/download/${KP_VERSION}/kptools-linux" \
+            -o kp-tools/kptools-linux
+          curl -fL --retry 5 --retry-delay 3 \
+            "https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch/releases/download/${KP_VERSION}/kpimg" \
+            -o kp-tools/kpimg
+          echo "a6b912ca964d35427d7fbcd87273abac604970e9746fa0613362be971f07259d  kp-tools/kptools-linux" | sha256sum -c -
+          echo "ab020f31ca1c058603917e46d8a6691fbce0dd5cdc135a9cd8dc780e89472716  kp-tools/kpimg" | sha256sum -c -
+          chmod +x kp-tools/kptools-linux
+          echo "KOKUBAN_KP_TOOLS_DIR=$PWD/kp-tools" >> "$GITHUB_ENV"
+
+      - name: Parse Project
+        run: ./kokuban_ci_core parse --project "$PROJECT"
+
+      - name: Checkout Kokuban Kernel
+        uses: actions/checkout@v7
+        with:
+          repository: YuzakiKokuban/android_kernel_samsung_sm8650
+          ref: ${{ env.KERNEL_REF }}
+          path: kernel_source
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup sccache
+        uses: hendrikmuhs/ccache-action@v1.2.25
+        with:
+          variant: sccache
+          key: kernel-build-s24-sm8650-sukisu-${{ env.SUKISU_COMMIT }}-${{ env.KP_VERSION }}
+          restore-keys: kernel-build-s24-sm8650-sukisu-
+          max-size: 5G
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3 patch build-essential git libncurses5-dev bc bison flex \
+            libssl-dev p7zip-full pigz lz4 cpio curl libelf-dev dwarves jq \
+            lld pahole libdw-dev binutils-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabi gcc-arm-linux-gnueabi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure compat cross-linker
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          for name in arm-linux-gnueabi-ld arm-linux-gnueabi-ld.bfd; do
+            if ! command -v "$name" >/dev/null 2>&1; then
+              ln -sf "$(command -v ld.lld)" "$HOME/.local/bin/$name"
+            fi
+          done
+
+      - name: Build SukiSU 0.3
+        env:
+          KOKUBAN_MAKE_JOBS: 4
+        run: |
+          ./kokuban_ci_core build \
+            --project "$PROJECT" \
+            --branch "$VARIANT" \
+            --do-release false \
+            --apply-susfs true \
+            --apply-bbg false \
+            --apply-hybridmount false \
+            --lto none
+
+      - name: Collect Artifacts
+        if: always()
+        run: |
+          mkdir -p "$ARTIFACT_DIR"
+          shopt -s nullglob
+          cp -v *.zip "$ARTIFACT_DIR/" 2>/dev/null || true
+          cp -v kernel_source/out/.config "$ARTIFACT_DIR/" 2>/dev/null || true
+          cp -v kernel_source/out/vmlinux.symvers "$ARTIFACT_DIR/" 2>/dev/null || true
+          cp -v kernel_source/out/arch/arm64/boot/Image "$ARTIFACT_DIR/" 2>/dev/null || true
+          {
+            echo "kernel_ref=$KERNEL_REF"
+            echo "sukisu_commit=$SUKISU_COMMIT"
+            echo "kernelpatch_version=$KP_VERSION"
+            echo "susfs=enabled"
+            echo "kpm=enabled"
+            echo "hybridmount=disabled"
+          } > "$ARTIFACT_DIR/build-info.txt"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: s24-sm8650-sukisu-0.3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.ARTIFACT_DIR }}
+          include-hidden-files: true
