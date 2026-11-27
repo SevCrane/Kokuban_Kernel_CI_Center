@@ -398,12 +398,16 @@ fn integrate_sukisu_source(kernel_source_path: &Path) -> Result<()> {
         &["common/drivers".to_string(), "drivers".to_string()],
     )
     .ok_or_else(|| anyhow!("SukiSU could not locate the kernel drivers directory"))?;
+    let driver_dir = fs::canonicalize(driver_dir)
+        .context("Failed to canonicalize the SukiSU driver directory")?;
     let source_root = if driver_dir.ends_with("common/drivers") {
         driver_dir
             .parent()
             .ok_or_else(|| anyhow!("Invalid SukiSU common source root"))?
+            .to_path_buf()
     } else {
-        kernel_source_path
+        fs::canonicalize(kernel_source_path)
+            .context("Failed to canonicalize the SukiSU kernel root")?
     };
     let sukisu_root = source_root.join("SukiSU");
     if sukisu_root.exists() {
@@ -426,7 +430,7 @@ fn integrate_sukisu_source(kernel_source_path: &Path) -> Result<()> {
             SUKISU_REPO,
             sukisu_string,
         ],
-        Some(source_root),
+        Some(&source_root),
         false,
     )?;
     run_cmd(
