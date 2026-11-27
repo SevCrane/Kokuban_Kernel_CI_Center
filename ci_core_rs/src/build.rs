@@ -518,9 +518,12 @@ fn patch_sukisu_kpm_image(image_path: &Path) -> Result<()> {
     verify_sukisu_kpm_tool(&kptools, SUKISU_KPTOOLS_SHA256)?;
     verify_sukisu_kpm_tool(&kpimg, SUKISU_KPIMG_SHA256)?;
 
-    let image_dir = image_path
-        .parent()
-        .ok_or_else(|| anyhow!("Kernel Image has no parent directory"))?;
+    let image_dir = fs::canonicalize(
+        image_path
+            .parent()
+            .ok_or_else(|| anyhow!("Kernel Image has no parent directory"))?,
+    )
+    .context("Failed to canonicalize the kernel Image directory")?;
     let patched = image_dir.join("Image.kpatch");
     let _ = fs::remove_file(&patched);
     run_cmd(
@@ -542,7 +545,7 @@ fn patch_sukisu_kpm_image(image_path: &Path) -> Result<()> {
                 .to_str()
                 .ok_or_else(|| anyhow!("patched Image path is not UTF-8"))?,
         ],
-        Some(image_dir),
+        Some(&image_dir),
         false,
     )?;
     if !patched.is_file() || patched.metadata()?.len() <= image_path.metadata()?.len() {
